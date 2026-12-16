@@ -68,6 +68,40 @@ class TestFpsResample:
         vals = new_coords[:, 0, 0]
         assert np.all(np.diff(vals) >= -1e-6)
 
+    def test_matches_plain_interpolation_when_all_valid(self):
+        rng = np.random.default_rng(0)
+        coords = rng.random((29, 4, 3)).astype(np.float32)
+        conf = np.ones((29, 4), dtype=np.float32)
+        new_coords, new_conf = _resample_fps(coords, conf, 29.0, 25.0)
+        src_t, dst_t = np.arange(29) / 29.0, np.arange(new_coords.shape[0]) / 25.0
+        expected = np.interp(dst_t, src_t, coords[:, 2, 1])
+        np.testing.assert_allclose(new_coords[:, 2, 1], expected, atol=1e-6)
+        np.testing.assert_array_equal(new_conf, 1.0)
+
+    def test_never_blends_with_undetected_zero_filled_points(self):
+        t = 29
+        coords = np.full((t, 1, 3), 100.0, dtype=np.float32)
+        conf = np.ones((t, 1), dtype=np.float32)
+        coords[10:15] = 0.0
+        conf[10:15] = 0.0
+        new_coords, new_conf = _resample_fps(coords, conf, 29.0, 25.0)
+        valid = new_conf[:, 0] >= 0.5
+        assert valid.any() and (~valid).any()
+        np.testing.assert_allclose(new_coords[valid, 0, :], 100.0)
+        np.testing.assert_array_equal(new_coords[~valid], 0.0)
+        np.testing.assert_array_equal(new_conf[~valid], 0.0)
+
+    def test_nearest_valid_frame_is_kept_at_a_gap_edge(self):
+        coords = np.array([[[1.0, 1.0, 1.0]], [[0.0, 0.0, 0.0]]], dtype=np.float32)
+        coords = np.repeat(coords, [10, 10], axis=0)
+        conf = np.repeat(np.array([[1.0], [0.0]], dtype=np.float32), [10, 10], axis=0)
+        new_coords, new_conf = _resample_fps(coords, conf, 30.0, 25.0)
+        src_t = np.arange(20) / 30.0
+        dst_t = np.arange(new_coords.shape[0]) / 25.0
+        nearest_valid = np.array([src_t[np.argmin(np.abs(src_t - d))] < 10 / 30.0 for d in dst_t])
+        assert np.all(new_conf[nearest_valid & (dst_t < 9 / 30.0), 0] == 1.0)
+        np.testing.assert_allclose(new_coords[new_conf[:, 0] >= 0.5, 0], 1.0)
+
 
 class TestFillInvalidRefs:
     def test_forward_fill(self):

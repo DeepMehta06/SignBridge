@@ -101,9 +101,14 @@ def load_raw(pose: Pose) -> tuple[np.ndarray, np.ndarray, dict[str, slice]]:
 def _resample_fps(
     coords: np.ndarray, confidence: np.ndarray, source_fps: float, target_fps: float
 ):
-    """Linearly interpolate coords + confidence from source_fps to target_fps.
+    """Validity-aware linear resampling of coords + confidence to target_fps.
 
-    Identity if source_fps == target_fps (the common case for this dataset).
+    A target frame between source frames ``lo`` and ``hi`` (weight ``w`` towards ``hi``)
+    is interpolated only where both bracketing points are valid. Where exactly one is
+    valid, it takes that point if it is also the nearer one, otherwise it is invalid.
+    Undetected points are zero-filled upstream, so blending them would drag coordinates
+    towards the image origin while the blended confidence could still pass the threshold.
+    Identity if source_fps == target_fps.
     """
     t_orig = coords.shape[0]
     if t_orig <= 1 or abs(source_fps - target_fps) < 1e-6:
@@ -112,19 +117,29 @@ def _resample_fps(
     duration = (t_orig - 1) / source_fps
     t_new = max(1, int(round(duration * target_fps)) + 1)
     src_times = np.arange(t_orig) / source_fps
-    dst_times = np.arange(t_new) / target_fps
-    dst_times = np.clip(dst_times, src_times[0], src_times[-1])
+    dst_times = np.clip(np.arange(t_new) / target_fps, src_times[0], src_times[-1])
 
-    flat_coords = coords.reshape(t_orig, -1)  # (T, P*3)
-    new_flat_coords = np.empty((t_new, flat_coords.shape[1]), dtype=np.float32)
-    for c in range(flat_coords.shape[1]):
-        new_flat_coords[:, c] = np.interp(dst_times, src_times, flat_coords[:, c])
-    new_coords = new_flat_coords.reshape(t_new, coords.shape[1], coords.shape[2])
+    pos = np.interp(dst_times, src_times, np.arange(t_orig, dtype=np.float64))
+    lo = np.clip(np.floor(pos).astype(np.int64), 0, t_orig - 1)
+    hi = np.clip(lo + 1, 0, t_orig - 1)
+    w = (pos - lo)[:, None]
 
-    new_conf = np.empty((t_new, confidence.shape[1]), dtype=np.float32)
-    for c in range(confidence.shape[1]):
-        new_conf[:, c] = np.interp(dst_times, src_times, confidence[:, c])
+    valid = confidence >= CONFIDENCE_THRESHOLD
+    v_lo, v_hi = valid[lo], valid[hi]
+    both = v_lo & v_hi
+    take_lo = ~both & v_lo & (w < 0.5)
+    take_hi = ~both & v_hi & (w >= 0.5)
 
+    blend_c = (1 - w)[..., None] * coords[lo] + w[..., None] * coords[hi]
+    blend_f = (1 - w) * confidence[lo] + w * confidence[hi]
+    new_coords = np.where(
+        both[..., None],
+        blend_c,
+        np.where(take_lo[..., None], coords[lo], np.where(take_hi[..., None], coords[hi], 0.0)),
+    )
+    new_conf = np.where(
+        both, blend_f, np.where(take_lo, confidence[lo], np.where(take_hi, confidence[hi], 0.0))
+    )
     return new_coords.astype(np.float32), new_conf.astype(np.float32)
 
 

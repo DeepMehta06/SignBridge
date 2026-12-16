@@ -5,16 +5,48 @@ from scratch. The adapter maps those frames into T5's embedding space and
 they enter T5's encoder as ``inputs_embeds``; T5's own decoder then writes the
 English text. Nothing in T5 is frozen: the trainer gives the pose side a
 higher learning rate than T5 (see ``pose_parameters`` / ``t5_parameters``).
+
+``ModelVariant`` switches on optional components; the default reproduces the baseline module
+tree exactly, so baseline checkpoints keep loading. ``temporal_blocks`` inserts mask-aware
+residual Conv1D blocks between fusion and the adapter. ``align_mode`` adds a training-only
+pose-text alignment branch on the masked-mean-pooled T5 encoder states: ``shared_t5`` encodes the
+target text with the same T5 encoder (Shrestha & Zhang, WSLP 2026); ``frozen_text`` projects pose
+states into a precomputed frozen sentence-embedding space. Inference never needs target text.
 """
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import T5Config, T5ForConditionalGeneration
 
 from backend.phase3.constants import DROPOUT, FUSION_DIM, T5_MODEL_NAME
+from backend.phase3.models.alignment import AlignmentHead, masked_mean_pool
 from backend.phase3.models.pose_encoder import PoseEncoderStack
+from backend.phase3.models.temporal import TemporalEncoder
+
+ALIGN_MODES = ("none", "shared_t5", "frozen_text")
+
+
+@dataclass(frozen=True)
+class ModelVariant:
+    temporal_blocks: int = 0
+    temporal_kernel: int = 5
+    temporal_dropout: float = DROPOUT
+    align_mode: str = "none"
+    align_text_dim: int = 384
+
+    def __post_init__(self):
+        if self.align_mode not in ALIGN_MODES:
+            raise ValueError(f"align_mode must be one of {ALIGN_MODES}, got {self.align_mode!r}")
+        if self.temporal_blocks < 0:
+            raise ValueError("temporal_blocks must be >= 0")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 class PoseAdapter(nn.Module):
@@ -37,8 +69,9 @@ class PoseAdapter(nn.Module):
 
 
 class Phase3Translator(nn.Module):
-    def __init__(self, t5: T5ForConditionalGeneration):
+    def __init__(self, t5: T5ForConditionalGeneration, variant: ModelVariant | None = None):
         super().__init__()
+        self.variant = variant or ModelVariant()
         self.t5 = t5
         cfg = t5.config
         self.vocab_size = cfg.vocab_size
@@ -50,18 +83,35 @@ class Phase3Translator(nn.Module):
         self.pose_encoder_stack = PoseEncoderStack()
         embed_std = float(t5.get_input_embeddings().weight.detach().float().std())
         self.adapter = PoseAdapter(cfg.d_model, init_scale=embed_std)
+        v = self.variant
+        self.temporal = (
+            TemporalEncoder(FUSION_DIM, v.temporal_blocks, v.temporal_kernel, v.temporal_dropout)
+            if v.temporal_blocks
+            else None
+        )
+        self.align_head = (
+            AlignmentHead(cfg.d_model, v.align_text_dim) if v.align_mode == "frozen_text" else None
+        )
         self._gradient_checkpointing = False
 
     @classmethod
-    def from_pretrained(cls, name: str = T5_MODEL_NAME) -> "Phase3Translator":
-        return cls(T5ForConditionalGeneration.from_pretrained(name))
+    def from_pretrained(
+        cls, name: str = T5_MODEL_NAME, variant: ModelVariant | None = None
+    ) -> "Phase3Translator":
+        return cls(T5ForConditionalGeneration.from_pretrained(name), variant)
 
     @classmethod
-    def from_config(cls, config: T5Config) -> "Phase3Translator":
-        return cls(T5ForConditionalGeneration(config))
+    def from_config(
+        cls, config: T5Config, variant: ModelVariant | None = None
+    ) -> "Phase3Translator":
+        return cls(T5ForConditionalGeneration(config), variant)
 
     def pose_parameters(self):
-        return [*self.pose_encoder_stack.parameters(), *self.adapter.parameters()]
+        extra = [
+            *(self.temporal.parameters() if self.temporal is not None else []),
+            *(self.align_head.parameters() if self.align_head is not None else []),
+        ]
+        return [*self.pose_encoder_stack.parameters(), *extra, *self.adapter.parameters()]
 
     def t5_parameters(self):
         return list(self.t5.parameters())
@@ -88,6 +138,8 @@ class Phase3Translator(nn.Module):
         x = self.pose_encoder_stack(
             body, body_valid, hands, hands_valid, face, face_valid
         )
+        if self.temporal is not None:
+            x = self.temporal(x, src_key_padding_mask)
         x = self.adapter(x)
         out = self.t5.encoder(
             inputs_embeds=x,
@@ -95,6 +147,27 @@ class Phase3Translator(nn.Module):
             use_cache=False,
         )
         return out.last_hidden_state
+
+    def pose_embedding(
+        self, memory: torch.Tensor, src_key_padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Pooled, L2-normalised pose representation in the alignment space."""
+        pooled = masked_mean_pool(memory, src_key_padding_mask)
+        if self.align_head is not None:
+            return self.align_head(pooled)
+        return F.normalize(pooled.float(), dim=-1, eps=1e-6)
+
+    def text_embedding(
+        self, input_ids: torch.Tensor, text_key_padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Shared-T5-encoder text representation (training and evaluation probes only)."""
+        out = self.t5.encoder(
+            input_ids=input_ids,
+            attention_mask=(~text_key_padding_mask).long(),
+            use_cache=False,
+        )
+        pooled = masked_mean_pool(out.last_hidden_state, text_key_padding_mask)
+        return F.normalize(pooled.float(), dim=-1, eps=1e-6)
 
     def decode(
         self,
