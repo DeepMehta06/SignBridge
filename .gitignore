@@ -49,6 +49,10 @@ signbridge/data/raw/
 signbridge/data/processed/
 signbridge/data/self_recorded/
 
+# Local-only: real-data test fixtures and session handoff notes
+signbridge/backend/phase3/tests/fixtures/
+HANDOFF_*.md
+
 # Training runs and logs
 signbridge/runs/
 signbridge/logs/

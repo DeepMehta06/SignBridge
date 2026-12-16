@@ -4,6 +4,16 @@
 
 SignBridge is a real-time, bidirectional sign language interpreter supporting ISL (Indian Sign Language) and NGT (Nederlandse Gebarentaal / Dutch Sign Language). The system is designed as a production-ready, fully decoupled application with a Python ML backend and a React TypeScript frontend communicating over WebSocket for real-time inference.
 
+> **Status (2026-12).** Two recognition paths exist. Phases 1-2 built an
+> isolated-sign classifier (MediaPipe 130-d keypoints, 30-frame windows,
+> CNN + BiLSTM, 265 ISL classes). Phase 3 replaced the planned
+> classifier → word accumulator → IndicBERT/BERTje chain for continuous
+> signing with a direct pose-to-English translator (see
+> [Phase 3 translation core](#phase-3-translation-core-signbridgebackendphase3)).
+> Layers 3-5 below describe the isolated-sign design; Layers 4 and 5 are
+> superseded for continuous signing. The API, frontend and reverse mode are
+> still planned (Phases 4-5).
+
 ---
 
 ## High-level system diagram
@@ -109,7 +119,7 @@ Active model is swapped based on language toggle from frontend.
 
 ---
 
-### Layer 4 — Word accumulator (`backend/ml/inference/accumulator.py`)
+### Layer 4 — Word accumulator (`backend/ml/inference/accumulator.py`) — superseded for continuous signing
 
 **Technology:** Pure Python  
 **Input:** Stream of (sign_label, confidence) tuples  
@@ -123,7 +133,7 @@ Rules:
 
 ---
 
-### Layer 5 — NLP sentence construction (`backend/nlp/`)
+### Layer 5 — NLP sentence construction (`backend/nlp/`) — superseded by the Phase 3 translator
 
 **Technology:** HuggingFace Transformers  
 **Models:**
@@ -175,6 +185,51 @@ Backend → Frontend (on recognition):
   "audio_b64": "<base64 MP3>"
 }
 ```
+
+---
+
+## Phase 3 translation core (`signbridge/backend/phase3/`)
+
+Continuous ISL sentence translation, trained on iSign v1.1 (127,237
+sentence clips with English targets). Full record:
+`signbridge/docs/phases/PHASE_3.md`; experiment evidence:
+`signbridge/docs/phase3/`.
+
+```mermaid
+flowchart TD
+    A[".pose clip: 576 MediaPipe points + confidence"] --> B["PosePreprocessor"]
+    B --> B1["named components → body 66 pts (image + world), hands 42, face 68-pt subset"]
+    B1 --> B2["validity-aware resample to 25 fps"]
+    B2 --> B3["confidence ≥ 0.5 validity masks; shoulder-midpoint / shoulder-width normalisation"]
+    B3 --> B4["mask-aware 2x temporal pooling (12.5 fps)"]
+    B4 --> C["ModalityEncoder ×3: coords + validity → 128-d each"]
+    C --> D["modality dropout (train) → fusion 384 → 384"]
+    D --> E["optional TemporalEncoder: residual masked Conv1D blocks"]
+    E --> F["PoseAdapter 384 → 512"]
+    F --> G["T5-small encoder (inputs_embeds, attention mask)"]
+    G --> H["T5-small decoder → beam search (4)"]
+    H --> I["English"]
+    G -. "training only" .-> J["pose-text InfoNCE: pooled pose states vs T5-encoded target text"]
+    I --> K["MarianMT / NLLB → hi, mr, nl, es, fr, de"]
+    K --> L["gTTS → MP3"]
+```
+
+| Component | Module | Notes |
+|---|---|---|
+| Data pipeline | `data/archive_extractor.py`, `manifest_builder.py`, `source_groups.py`, `clean_manifest.py` | Source-group split (no source video in two splits); corrected grouping covers the dictionary uid family; quarantine for clips whose source straddled splits |
+| Preprocessing | `data/preprocessor.py` | Separate validity tensors carried into the model; undetected points never interpolated into real positions |
+| Datasets | `data/isign_dataset.py`, `data/cached_dataset.py`, `data/batch_sampler.py` | Lazy per-file loading, or versioned SSD feature cache; length-bucketed batches |
+| Model | `models/pose_encoder.py`, `models/translator.py`, `models/temporal.py`, `models/alignment.py` | `ModelVariant` makes temporal blocks and alignment configurable; default = baseline module tree |
+| Training | `training/trainer.py`, `training/pilot.py`, `training/scheduler.py` | AdamW, pose LR 1e-3 / T5 LR 1e-4, warmup + inverse-sqrt, bf16, gradient checkpointing, clip 1.0, label smoothing 0.1 |
+| Evaluation | `evaluation/evaluator.py`, `evaluation/beam_search.py`, `evaluation/grounding.py` | Translation metrics plus grounding: intervention NLL with source-clustered CIs, retrieval, generation health |
+| Output | `multilingual/`, `inference/` | Translation, TTS, session pipeline with per-stage latency |
+
+**Grounding is the design constraint.** The first full run produced fluent,
+input-independent English. Changes to the core are therefore accepted only
+after controlled, source-disjoint experiments show that the output depends
+more on the signing (wrong-clip and same-source NLL gaps, retrieval) without
+an unexplained loss in translation quality. Larger visual Transformers,
+GNNs or larger language models are not added without such evidence.
 
 ---
 
@@ -233,3 +288,8 @@ Model weights hosted on HuggingFace Hub, pulled at container startup.
 | NLP — NGT | BERTje | Best Dutch BERT model, Radboud University |
 | Styling | Tailwind | Utility-first, consistent design system |
 | Model format | PyTorch .pt | Faster loading than ONNX for development phase |
+| Continuous translation core (Phase 3) | Pose encoders + adapter into pretrained T5-small | Pretrained decoder supplies fluent English; small enough for an 8 GB laptop GPU; replaced a from-scratch 6+4-layer Transformer |
+| Mixed precision (Phase 3) | bf16 | T5 overflows in fp16 |
+| Learning rates (Phase 3) | Pose side 1e-3, T5 1e-4 | Pose stack is trained from scratch; T5 is only nudged so its language ability survives |
+| Splits (Phase 3) | Source-video grouped, with quarantine | Clips from one video share signer and context; random splits overstate scores |
+| Grounding objective (Phase 3, current lead) | Shared-T5 pose-text InfoNCE (λ 0.5, τ 0.07) | Improved every grounding measure across 3 seeds at 5K clips; being confirmed at 20K; frozen-text alignment and hard negatives were not better |

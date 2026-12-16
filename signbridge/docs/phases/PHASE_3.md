@@ -1,12 +1,13 @@
 # Phase 3 — iSign Pose-to-English Translation + Multilingual TTS
 
-**Status:** 🟡 In progress — data preparation complete, model swap to pretrained T5-small pending
-**Implementation date:** 2026-09-25 (initial pipeline) · 2026-11-30 (data preparation milestone)
+**Status:** 🟡 In progress — T5-small translator implemented; grounding research programme (Gates 1-5) under way
+**Implementation date:** 2026-09-25 (initial pipeline) · 2026-11-30 (data preparation) · 2026-12 (T5-small swap, grounding diagnostics, pilot experiments)
 **Dataset extraction:** ✅ COMPLETED (2026-10-09) — 127,237/127,237 `.pose` files on `D:`, verified
 **Data audit + cleaning:** ✅ COMPLETED (2026-11-30) — full-corpus per-file scan, cleaned manifests built (see §3)
-**Model swap to T5-small:** ⬜ PLANNED (decided 2026-11-30, not yet implemented — see §10)
-**Full training:** ⬜ PLANNED (not yet started — long-running, user-initiated)
-**Evaluation:** ⬜ PLANNED (blocked on full training)
+**Model swap to T5-small:** ✅ COMPLETED — pose stack + adapter feeding pretrained `google-t5/t5-small` (see §10)
+**Full training:** ⏸ PAUSED at optimizer step 9,250 (epoch 2) — outputs ignored the signing; checkpoint preserved, not resumed (see §22)
+**Grounding research:** ✅ Gate 1 diagnostics · ✅ Gate 2 pilot data + corrected baseline · ✅ Gate 3 5K screening · 🟡 Gate 4 20K confirmation running · ⬜ Gate 5 full-scale configuration (see §22a and [`docs/phase3/`](../phase3/))
+**Test-set evaluation:** ⬜ PLANNED (test split untouched until final model selection)
 **Multilingual/TTS validation:** ⬜ PLANNED (blocked on network access to download translation models)
 
 This document describes what has actually been built and what has actually
@@ -26,10 +27,16 @@ gTTS. Phase 1 and Phase 2 code and artifacts are untouched — Phase 3 is
 entirely new code under `backend/phase3/`.
 
 ```
-iSign pose sequence -> Transformer encoder-decoder -> English text
-                     -> MarianMT / NLLB              -> target-language text
-                     -> gTTS                          -> speech (MP3)
+iSign pose sequence -> pose encoders + fusion -> adapter -> T5-small encoder-decoder -> English text
+                     -> MarianMT / NLLB                                              -> target-language text
+                     -> gTTS                                                         -> speech (MP3)
 ```
+
+The first full training run showed that the translator produced fluent but
+generic English largely independent of the input clip. Since 2026-12 the work
+has been a gated research programme to make the model use the signing
+(grounding), with every claim backed by controlled, source-disjoint
+measurements; see §22a.
 
 ## 2. Problem definition
 
@@ -127,6 +134,30 @@ text that also appears verbatim in train (a different source group signing
 the same sentence), so val/test scores are mildly optimistic relative to a
 fully novel-sentence benchmark.
 
+**Grouping correction (2026-12-16).** The `-N`/`--N` rule misses the
+dictionary uid family (`<YouTube11>_w`, `_d`, `_e1`..`_e4`: a word, its
+definition and its examples cut from one video), which fell back to the full
+uid as its own group. `backend/phase3/data/source_groups.py` handles all
+three families; under it 219 groups straddled splits (1,078 clips). The
+original manifests are left unchanged so earlier runs stay reproducible;
+instead 130 val and 133 test clips are quarantined
+(`runs/phase3/pilot_data/quarantine_{val,test}.csv`). With the quarantine
+applied, `scripts/phase3_pilot/verify_disjointness.py` confirms 0 shared
+uids, source groups and raw video ids between train (full and pilot
+cohorts), dev and test, and 0 byte-identical pose arrays between the 20K
+cohort and dev. Without the quarantine, train and test share 122 source
+videos, so **the quarantine must be applied to every reported test score.**
+
+**Pilot cohorts (derived, never modifying the originals).** Built by
+`scripts/phase3_pilot/build_pilot_manifests.py` with seed 42 and recorded
+hashes: nested, stratified training cohorts tiny128 ⊂ screen5k ⊂ confirm20k
+(3,562 sources in confirm20k), a source-disjoint dev cohort `dev_full`
+(5,546 clips, 187 sources) and its fixed 1,000-clip subset `dev1000`
+(181 sources). Pose features for these clips are cached as versioned `.npz`
+files on the local SSD (`scripts/phase3_diagnostics/build_pose_cache.py`,
+cache key = hash of `preprocessor.py` + `constants.py`), so pilot training
+never reads the USB drive. Details: [`docs/phase3/pilot_protocol.md`](../phase3/pilot_protocol.md).
+
 ### Data pipeline (as built and run)
 
 ```mermaid
@@ -200,10 +231,9 @@ where face tracking failure is the dominant cause.
   training split (87 clips, 0.08% of cleaned train). Validation and test
   keep every clip that passes the quality filters (their longest are 647
   and 720 frames), so reported scores are not flattered by the cutoff.
-  Length-bucketed batching for the remaining long tail is still to be
-  built. Whether 500 frames fits in the 8.6 GB GPU has **not** been
-  measured; if the first run runs out of memory the cutoff is lowered (400
-  would drop 209 train clips).
+  Length-bucketed batching is implemented (§12). Measured on the 8 GB
+  GPU with bf16 and gradient checkpointing: a worst-case batch of 32 clips
+  at 500 frames peaks at about 2.5 GB, so the cutoff is not memory-bound.
 
 ## 4. Data format (verified against a real file)
 
@@ -250,9 +280,15 @@ jaw). Enforced by assertions at import time and by
 ![Preprocessing pipeline](../diagrams/03_preprocessing_pipeline.svg)
 
 1. **Extract named components** — by name from the file's own header.
-2. **FPS normalization** — linear interpolation of coordinates *and*
-   confidence to 25 FPS (identity when source is already 25 FPS, the common
-   case observed).
+2. **FPS normalization** — validity-aware interpolation of coordinates and
+   confidence to 25 FPS (identity when the source is already 25 FPS). When
+   both neighbouring source frames are valid the point is linearly
+   interpolated; when only one is valid the nearer valid frame is copied if
+   it is the closer neighbour; otherwise the point is invalid. Undetected
+   points (zero-filled by MediaPipe) are never blended into real positions.
+   55.6% of clips are 29 fps, and the earlier plain interpolation corrupted
+   2.8% of hand points (median error 0.37 shoulder widths); fixed
+   2026-12-16 with regression tests.
 3. **Confidence/validity mask** — `confidence >= 0.5`.
 4. **Spatial reference** — per-frame shoulder midpoint (landmarks 11, 12).
    Image-space reference/scale is shared across body-image, hands, and
@@ -271,66 +307,95 @@ jaw). Enforced by assertions at import time and by
 
 ## 9. Modality encoders + fusion
 
-![Modality architecture](../diagrams/04_modality_architecture.svg)
-
 Each modality: `Linear(coord_dim -> 128) + Linear(valid_dim -> 128)` (summed,
 not concatenated — a documented design choice so validity acts as an
 additive prior rather than doubling dimensionality) -> `LayerNorm` ->
 `Dropout(0.1)`. Modality dropout (training only, p=0.1, drops exactly one
 of {body, hands, face} per sample, never zero and never more than one) is
-applied before fusion. Fusion: `concat(384) -> Linear(384 -> 256) ->
-LayerNorm -> Dropout(0.1)`.
+applied before fusion. Fusion: `concat(384) -> Linear(384 -> 384) ->
+LayerNorm -> Dropout(0.1)`. No positional encoding is added on the pose
+side: T5's relative position bias supplies position information.
 
-## 10. Transformer
+```mermaid
+flowchart LR
+    B["body coords T×198 + valid T×66"] --> BE["Linear→128 + Linear→128, sum, LayerNorm, Dropout"]
+    H["hands coords T×126 + valid T×42"] --> HE["Linear→128 + Linear→128, sum, LayerNorm, Dropout"]
+    F["face coords T×204 + valid T×68"] --> FE["Linear→128 + Linear→128, sum, LayerNorm, Dropout"]
+    BE --> MD["modality dropout p=0.1, train only"]
+    HE --> MD
+    FE --> MD
+    MD --> FU["concat 384 → Linear 384→384 → LayerNorm → Dropout"]
+    FU --> TB["optional temporal blocks (variant), §10"]
+    TB --> AD["adapter: Linear 384→512 → LayerNorm (gain = T5 embedding std) → Dropout"]
+    AD --> T5["T5-small encoder (inputs_embeds)"]
+```
 
-> **Direction change (decided 2026-11-30, PLANNED — not implemented).**
-> The first training experiment will replace the from-scratch 6+4-layer
-> Transformer and the GPT-2 tokenizer described in §10-§12 with a
-> pretrained **T5-small** (`T5ForConditionalGeneration`, hidden size 512,
-> its own SentencePiece tokenizer) fed by a new pose adapter
-> (384 → 512, trained jointly with T5, not frozen). T5-base is a later
-> comparison; optional facial blendshapes are out of scope for now. The
-> modality encoders, fusion, preprocessing, dataset, collator and the data
-> pipeline in §3 stay as they are. Until the swap lands, §10-§13 describe
-> the code that exists today. Target-length statistics in §3 were measured
-> with the GPT-2 tokenizer and must be re-measured with T5's tokenizer.
+## 10. Translator: pose adapter + pretrained T5-small (implemented)
 
-![Encoder-decoder](../diagrams/05_transformer_encoder_decoder.svg)
+`backend/phase3/models/translator.py` (`Phase3Translator`):
 
-Fixed sinusoidal positional encoding (dynamically extends its buffer for
-sequences longer than initially allocated — never truncates). 6-layer
-encoder / 4-layer decoder, `d_model=256`, `nhead=8` (`head_dim=32`),
-`dim_feedforward=1024`, `dropout=0.1`, `activation=relu`, `norm_first=True`.
-Decoder uses causal self-attention + encoder-decoder cross-attention, both
-respecting padding masks.
+- The fused pose frames (384-d) pass through `PoseAdapter`
+  (`Linear 384 -> 512 -> LayerNorm -> Dropout`, LayerNorm gain initialised to
+  the standard deviation of T5's input embeddings so pose frames arrive on
+  the scale T5 was trained on) and enter the **T5-small encoder** as
+  `inputs_embeds` with the source padding mask as attention mask.
+- The **T5-small decoder** (`google-t5/t5-small`, d_model 512, 6+6 layers,
+  relative position bias) generates English; decoding starts from the pad
+  token (id 0) and ends with EOS (id 1). Logits come from T5's tied
+  `lm_head` with T5's `d_model^-0.5` rescaling.
+- Nothing is frozen. The pose side (encoders, fusion, optional modules,
+  adapter) and T5 are separate optimizer parameter groups (§12).
+- **60,945,024 parameters** in the baseline (438,400 pose-side), measured.
+
+**Configurable variants (`ModelVariant`).** The default reproduces the
+baseline module tree exactly, so baseline checkpoints load unchanged
+(covered by test). Optional modules are created after the pose stack, so
+pose-side initialisation is identical across variants for a given seed.
+
+| Field | Values | Effect |
+|---|---|---|
+| `temporal_blocks`, `temporal_kernel`, `temporal_dropout` | 0 (default) / N, odd kernel (5), 0.1 | `backend/phase3/models/temporal.py`: N mask-aware residual blocks `LayerNorm -> Conv1d(384, k, stride 1) -> GELU -> Dropout` between fusion and adapter, padded frames zeroed before and after every block, resolution preserved. 2 blocks add 1.48M parameters. |
+| `align_mode` | `none` (default), `shared_t5`, `frozen_text` | Training-only pose-text InfoNCE on the masked-mean-pooled T5 encoder states (`backend/phase3/models/alignment.py`). `shared_t5` encodes the target text with the same T5 encoder (in-batch negatives, identical texts masked out); `frozen_text` projects pose states into a precomputed frozen all-MiniLM-L6-v2 space with a full-cohort candidate bank and near-duplicate masking. Inference never uses target text. |
+
+Current lead from the controlled experiments (§22a): `align_mode="shared_t5"`
+(InfoNCE weight 0.5, temperature 0.07, both reference values rather than
+tuned). Temporal blocks are inconclusive at 5K clips and are being retested
+at 20K.
 
 ## 11. Tokenizer
 
-`GPT2TokenizerFast` (BPE). GPT-2 ships with only an EOS token
-(`<|endoftext|>`, id `50256`), which also serves as BOS and UNK; a `<pad>`
-token was added (id `50257`), so `vocab_size = 50258` — all IDs resolved
-**dynamically** off the tokenizer, never hardcoded (verified: real run,
-§16). The model's token embedding and output projection are resized to
-match. Targets over 64 tokens follow an explicit, configurable policy
-(`TRUNCATE` / `DROP` / `ERROR`); the default (`TRUNCATE`) always logs the
-event — it is never silent.
+`backend/phase3/data/tokenizer.py` wraps `T5TokenizerFast` (SentencePiece,
+32,100 ids; T5's embedding matrix is padded to 32,128, which is harmless).
+T5 has no BOS token, so the decoder start token is pad (id 0); EOS is id 1.
+Targets over 64 tokens are truncated with a logged warning and EOS is kept.
+Target lengths under the T5 tokenizer (cleaned train): 5 / 11 / 16 / 21 / 29
+tokens at the 5th / 25th / 50th / 75th / 95th percentiles
+(`runs/phase3/pilot_data/provenance.json`).
 
 ## 12. Training strategy
 
-![Training pipeline](../diagrams/06_training_pipeline.svg)
+Full-run trainer (`backend/phase3/training/trainer.py`): AdamW
+(`betas=(0.9, 0.98)`, `eps=1e-8`, `weight_decay=0.01`) with two parameter
+groups: pose side peak LR `1e-3` (trained from scratch), T5 peak LR `1e-4`
+(pretrained, nudged gently). Linear warmup then inverse-square-root decay
+(`backend/phase3/training/scheduler.py`), stepped once per optimizer
+update. **bf16** autocast (T5 overflows in fp16, so no GradScaler), gradient
+checkpointing on T5, gradient accumulation, clipping at norm 1.0, label
+smoothing 0.1, length-bucketed batching
+(`backend/phase3/data/batch_sampler.py`) to keep padding low.
 
-AdamW (`lr` driven by the scheduler, `betas=(0.9, 0.98)`, `eps=1e-9`,
-`weight_decay=0.01`). LR schedule: linear warmup to `1e-4` over 4000
-*optimizer* steps, then `1e-4 * sqrt(4000/step)` — deliberately not the
-literal Vaswani formula, so `1e-4` is an actual peak, not a side effect of
-`d_model`. `scheduler.step()` fires once per optimizer update (i.e. once
-per 4 micro-batches under gradient accumulation), never once per
-micro-batch — verified by test. Batch size 8, gradient accumulation 4
-(effective batch 32), FP16 mixed precision (`torch.amp.autocast` /
-`torch.amp.GradScaler`, the modern API for torch 2.5.1), gradient
-checkpointing (encoder and decoder each wrapped in
-`torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`), gradient
-clipping at norm 1.0, label smoothing 0.1.
+Controlled pilot trainer (`backend/phase3/training/pilot.py`, used for all
+Gate 2-4 experiments): same optimizer, LRs, schedule family, precision,
+clipping and smoothing, but a fixed optimizer-step budget with warmup = 6%
+of the budget, physical batch 32 (31 in-batch negatives for InfoNCE),
+cached features, every RNG seeded, accumulation groups allowed to span
+epochs, separate logging of smoothed training CE, alignment loss and the
+gradient norm each loss sends into the encoder output, unsmoothed dev NLL
+under grounding interventions on a fixed schedule, model-only snapshots at
+chosen steps, and optional thermal throttling (`step_sleep_s`,
+`cpu_threads`) that changes wall time but not the optimization trajectory.
+Each run writes `experiment.json` (git state, config, parameter counts,
+cache schema, summary), `dev_curve.csv` and `train_log.csv`.
 
 ## 13. Checkpointing
 
@@ -390,14 +455,36 @@ batch-size reduction or CPU fallback.
 
 ## 17. Evaluation
 
-![Evaluation pipeline](../diagrams/08_evaluation_pipeline.svg)
+**Translation metrics** (`backend/phase3/evaluation/evaluator.py`):
+BLEU-1/2/3/4 (`sacrebleu` `BLEU` class, 13a tokenisation), ROUGE-L
+(`rouge_score`), WER (`jiwer`), average generated length, EOS-completion
+rate and max-length hit rate; beam search (beam 4, length penalty 1.0,
+max 64). No "accuracy" metric. The pilot evaluator also reports chrF2.
 
-`backend/phase3/evaluation/evaluator.py` computes BLEU-1/2/3/4
-(`sacrebleu`), ROUGE-L (`rouge_score`), WER (`jiwer`), average generated
-length, EOS-completion rate, and max-length hit rate — deliberately no
-"accuracy" metric, since token/sentence accuracy is not a meaningful
-primary measure of open-vocabulary translation quality. Generation uses
-beam search (beam=4, length_penalty=1.0, max_length=64).
+**Grounding evaluation** (`backend/phase3/evaluation/grounding.py`,
+`scripts/phase3_pilot/evaluate_pilot.py`). Translation scores alone cannot
+show whether the output depends on the signing, so every pilot checkpoint
+is also measured on the fixed source-disjoint `dev1000` cohort:
+
+- **Teacher-forced NLL panel**: unsmoothed NLL of the true sentence given the
+  true clip (D0) versus intervened inputs: a wrong clip (unrestricted,
+  length-matched from another source, and length-close from the *same*
+  source), zeroed or constant pose, permuted or time-reversed frames, each
+  modality removed at the input or at its embedding, and a constant adapter
+  output. Gaps carry 95% bootstrap CIs clustered by source video.
+- **Retrieval** on a fixed pool (30 sources x 10 clips): likelihood PMI
+  (log P(y_j | x_i) minus the pool-marginal) and shared-T5 embedding cosine,
+  R@1/5/10 and MRR over all candidates, same-source candidates, and
+  same-source length-controlled candidates.
+- **Generation health**: beam-4 and greedy BLEU-1/4, chrF, ROUGE-L, distinct
+  outputs, repeated-trigram rate, length ratio, EOS and cap-hit rates, most
+  frequent outputs.
+- **Length-matched re-pairing test** on generated outputs and
+  **input-independent controls** (e.g. a random training sentence of matched
+  length), so content gains are separated from length effects.
+- **chrF decomposition** (`scripts/phase3_pilot/analyze_chrf.py`): character
+  precision/recall, word-level precision/recall, genericness, a
+  length-truncation control and same-clip qualitative tables.
 
 ## 18. Multilingual architecture
 
@@ -417,9 +504,8 @@ use and cached per-process — never reloaded per call. TTS via `gTTS`.
 START/STOP-session -> preprocessing -> encode -> beam-search decode ->
 translate -> synthesize, measuring and reporting per-stage latency
 (preprocessing/encoder/decoder/translation/TTS/total). **"Real-time" is
-never claimed without a measurement** — no latency numbers exist yet
-because Stage 06+ has not been run to completion (blocked on dataset
-extraction). Automatic sentence-boundary detection is explicitly out of
+never claimed without a measurement** — no end-to-end latency numbers
+exist yet, because no model has been selected for deployment. Automatic sentence-boundary detection is explicitly out of
 scope. Live webcam -> pose capture is *not* implemented in this phase —
 `Session.stop()` takes an already-captured `.pose` file (a recording, or a
 future capture bridge); Phase 1's MediaPipe extractor produces a different,
@@ -428,24 +514,82 @@ reused here.
 
 ## 20. Model parameter count — COMPLETED (measured)
 
-**34,925,394 parameters** (`Phase3Translator`, real tokenizer vocab_size=
-50,258, measured via `python scripts/one_run.py --stage05`, 2026-09-25).
+**60,945,024 parameters** for the T5-small baseline (`Phase3Translator`,
+measured 2026-12-16), of which 438,400 are pose-side (modality encoders,
+fusion, adapter). Two temporal blocks add 1,476,864. The superseded
+from-scratch Transformer had 34,925,394 (2026-09-25).
 
 ## 21. Pre-training validation — COMPLETED
 
-Stage 05's synthetic-data checks (spec §21) all passed on real hardware
-(RTX 4060 Laptop GPU, CUDA 12.1, FP16 autocast):
-`output_shape_correct=True, no_nan=True, no_inf=True, gradients_flow=True`.
-The full automated test suite (`backend/phase3/tests/`, 69 tests) also
-passes — see §23.
+Stage 05's synthetic-data checks passed on real hardware (RTX 4060 Laptop
+GPU). Architecture sanity checks for the variants (2026-12-16): padding
+invariance of the temporal blocks with garbage padding, temporal order
+sensitivity, receptive field, gradient flow into every new module,
+baseline state-dict compatibility, identical pose initialisation across
+variants, and memorisation of 128 clips (train CE 0.29 baseline / 0.17 with
+temporal blocks after 1,200 steps). Test suite: **144 passed** on the GPU
+(`backend/phase3/tests/`).
 
 ## 22. Actual training results
 
-**None yet.** The pose corpus is now extracted, audited and cleaned (§3),
-but no training has run: Stage 06 (5,000-sample smoke test) and Stage 07
-(full training) are waiting on the T5-small swap (§10). No loss curves,
-BLEU scores, or generated examples exist. This section will be updated with
-real numbers, not placeholders, once those stages complete.
+**Full run (paused).** Run `phase3_dev_prep` trained on the full cleaned
+train split to optimizer step 9,250 (epoch 2). Generated sentences were
+fluent but generic and largely independent of the input. The run is paused,
+and `runs/phase3/phase3_dev_prep/checkpoints/last.pt` is preserved
+unmodified (sha256 `0f2e88ff...f7e6`, read-only copy outside OneDrive). On
+`dev1000`: NLL 3.857, chrF 13.76.
+
+## 22a. Grounding research programme
+
+Reports with full tables, CIs and caveats are in
+[`docs/phase3/`](../phase3/). Summary of measured results:
+
+**Gate 1: diagnostics on the step-9,250 checkpoint**
+([report](../phase3/diagnostics_step9250_report.md)).
+- Clip length explains roughly 40-55% of the earlier "shuffled clips score
+  worse" gap. A residual content effect remains (BLEU-1 +0.87
+  [0.35, 1.41], chrF +0.66 [0.32, 0.98] against length-matched re-pairing).
+- Teacher-forced NLL rises by only 0.072 [0.048, 0.102] nats/token for a
+  length-matched wrong clip, and by 0.015 for a same-source clip; a constant
+  adapter output costs 1.131. Near-invariance to time reversal (+0.003)
+  shows weak temporal sensitivity, not a literal bag-of-frames model. The
+  face stream is non-discriminative; adapter magnitude matches T5's
+  embedding scale, so a magnitude mismatch is not supported.
+- A random length-matched training sentence scores chrF 13.60 against the
+  model's 13.83.
+
+**Gate 2: pilot data and corrected baseline**
+([report](../phase3/gate2_report.md)). Grouping corrected and quarantine
+applied (§3), validity-aware resampling fixed (§8), nested pilot cohorts and
+SSD cache built, physical batch 32 measured to fit (peak about 3 GB). The
+5K-clip baseline matches the full-data step-9,250 checkpoint on every
+grounding measure.
+
+**Gate 3: 5K screening, 4,000 steps, seed 42**
+([report](../phase3/gate3_report.md)).
+
+| | E0 baseline | E1 temporal | E2 shared-T5 InfoNCE | E2b frozen-text InfoNCE | E3 temporal + E2 |
+|---|---:|---:|---:|---:|---:|
+| Same-source wrong-clip NLL gap | 0.012 | 0.013 | 0.057 | 0.026 | 0.040 |
+| Length-matched wrong-clip NLL gap | 0.061 | 0.057 | 0.113 | 0.072 | 0.113 |
+| PMI retrieval MRR | 0.064 | 0.069 | 0.105 | 0.088 | 0.101 |
+| chrF | 13.80 | 13.80 | 13.21 | 13.87 | 13.53 |
+| BLEU-1 | 11.24 | 10.13 | 12.45 | 11.63 | 11.90 |
+| Distinct outputs (of 1,000) | 224 | 176 | 652 | 522 | 590 |
+
+Across seeds 42/43/44, E2 beats E0 on every grounding measure and on BLEU-1
+in 3/3 seeds and is lower on chrF in 3/3 seeds. The chrF drop is entirely
+lower character recall (95% CIs exclude zero); character precision is
+slightly higher. E0's outputs are longer and more repetitive, and truncating
+E0's outputs to E2's lengths puts E0 below E2. Source-aware hard negatives
+(E4) showed no demonstrated benefit. A larger grounding gap is not by
+itself evidence of better translation; absolute translation quality is
+still close to the input-independent control.
+
+**Gate 4: 20K confirmation (running).** E0 and E2 at 16,000 steps (the same
+number of passes over the data as Gate 3), with snapshots at 4K/8K/12K/16K
+for equal-step and equal-epoch comparisons. E1/E3 are run only if the
+E0/E2 results justify them. Full-data training is not started.
 
 ## 23. Experiment history
 
@@ -466,6 +610,15 @@ real numbers, not placeholders, once those stages complete.
 | 2026-11-30 | `pose_stats` per-file scan (3 sessions: stopped by user, then the external drive disconnected, then completed) | `file_stats.csv`, 127,237 unique rows, 0 empty cells |
 | 2026-11-30 | `clean_manifest` run (quality filters, then the 500-frame training-only cutoff) | 124,580 rows kept (112,790 / 5,676 / 6,114); 2,657 removed incl. 87 over-length train clips |
 | 2026-11-30 | `pytest backend/phase3/tests` under `ml_cuda` | **96/96 passed** (78 existing + 18 new for `pose_stats` and `clean_manifest`) |
+| 2026-12-05 | T5-small translator with pose adapter, bf16, length-bucketed batching (`321ea32`) | Implemented |
+| 2026-12-08 | BLEU-1..4 via the sacrebleu `BLEU` class (`fdbca72`); 5,000-sample smoke test | `smoke_test_final.pt` |
+| 2026-12-09 | Full run `phase3_dev_prep` | Paused at step 9,250 (epoch 2): generic, weakly grounded output |
+| 2026-12-16 | Gate 1 diagnostics (length-matched re-pairing, NLL panel, controls, decoding, data integrity) | Weak grounding confirmed; resampling bug found |
+| 2026-12-16 | Gate 2: grouping fix + quarantine, pilot cohorts, SSD cache, corrected baseline | 5K baseline matches step-9,250 on grounding |
+| 2026-12-16 | Gate 3: E0-E4 at 5K, seeds 42-44 for E0/E2 | Shared-T5 InfoNCE (E2) retained as lead; chrF regression traced to character recall |
+| 2026-12-16 | `pytest backend/phase3/tests` on GPU | **144 passed** |
+| 2026-12-16 | Source-disjointness verification (train/dev/test, with quarantine) | 0 shared uids, groups, video ids; 0 duplicate pose arrays |
+| 2026-12-16 | Gate 4 started: E0 and E2 on 20K, 16,000 steps, throttled | Running |
 
 ## 24. Known failures
 
@@ -499,31 +652,59 @@ real numbers, not placeholders, once those stages complete.
 
 ## 25. Final metrics
 
-Not available — see §22.
+Not available: no model has been selected and the test split has not been
+scored. Pilot numbers are on the source-disjoint dev cohort and use the
+corrected source-group split; they must not be compared with published
+iSign results on random splits.
 
 ## 26. Final architecture diagram
 
-![Complete Phase 3 architecture](../diagrams/01_phase3_architecture.svg)
+```mermaid
+flowchart TD
+    A["iSign .pose file"] --> B["named-component extraction"]
+    B --> C["validity-aware resample to 25 fps"]
+    C --> D["confidence mask 0.5, shoulder-relative normalisation"]
+    D --> E["mask-aware 2x temporal pooling"]
+    E --> F["body / hands / face encoders → 128 each, modality dropout"]
+    F --> G["fusion 384 → 384"]
+    G --> H["optional temporal Conv1D blocks (variant)"]
+    H --> I["adapter 384 → 512"]
+    I --> J["T5-small encoder (inputs_embeds)"]
+    J --> K["T5-small decoder → beam search"]
+    J -. "training only (variant)" .-> L["pose-text InfoNCE vs T5-encoded target text"]
+    K --> M["English text"]
+    M --> N["MarianMT / NLLB → Hindi, Marathi, Dutch, Spanish, French, German"]
+    N --> O["gTTS → MP3"]
+```
 
-See `docs/diagrams/` for all ten rendered diagrams (`.mmd` source + `.svg`
-+ `.png`): architecture, data loading, preprocessing, modality encoders,
-transformer, training, resume state machine, evaluation, multilingual, and
-the full end-to-end system.
+The rendered diagrams in `docs/diagrams/` predate the T5 swap: 01, 04, 05,
+06 and 08 still show the from-scratch 256-d Transformer and the FP16 loop,
+and are kept only as a historical record. The Mermaid blocks in this
+document are current.
 
 ## 27. Limitations
 
-- Full corpus training has not run; all architecture/pipeline correctness
-  claims above are backed by unit tests and synthetic-data validation, not
-  by real-data training results.
+- The only full-corpus run was paused at step 9,250 with weakly grounded
+  output; no configuration has yet been confirmed at full scale (Gate 5).
+- Translation quality on dev is still close to an input-independent
+  baseline. The contrastive lead improves grounding measures but lowers chrF
+  (character recall); whether grounding gains become translation gains at
+  larger scale is the open question for Gates 4-5.
+- Temporal modelling, optimisation choices (separate LRs, partial freezing,
+  staged pretraining, longer training) and dataset scale remain open
+  hypotheses, not settled findings.
+- The z (depth) channels carry almost no signal, the face stream is
+  non-discriminative under the current normalisation, and 2x pooling
+  shortens wrist trajectories by about 21%; face-local normalisation,
+  2D-only input, wrist-relative hands and validity-aware velocity are
+  queued secondary experiments.
 - The extracted pose corpus exists only on one external USB drive (the raw
   archives were deleted after verification); there is no second copy.
 - Per-modality validity statistics (§3) come from a 6,000-file sample, not
   the full corpus; the per-file `file_stats.csv` now covers every file and
   can replace them.
-- The 500-frame training cutoff has not been tested against the 8.6 GB GPU,
-  and length-bucketed batching is not built yet.
-- Target-length statistics are for the GPT-2 tokenizer; the planned T5
-  tokenizer will give different token counts.
+- Target-length statistics in §3's audit table use the GPT-2 tokenizer;
+  T5 token counts are in §11.
 - Marathi translation relies on a large (600M-param) fallback model since
   no dedicated Helsinki-NLP `en->mr` MarianMT model exists.
 - Live webcam capture is not wired into the inference session in this

@@ -63,8 +63,8 @@ Supporting two structurally different sign languages in one system also means th
 ## 3. Objectives
 
 - Classify isolated ISL signs in real time from webcam input using a CNN + BiLSTM model trained on the INCLUDE dataset (265 classes, 71.35% top-1 accuracy on test set).
-- Classify NGT signs after Phase 3 annotation parsing of the HoReCo corpus.
-- Assemble recognised signs into grammatically correct sentences using IndicBERT (ISL) and BERTje (NGT).
+- Translate continuous ISL sentences directly from pose sequences into English (Phase 3: pose encoders + pretrained T5-small, trained on iSign), then into six further languages.
+- Classify NGT signs once the HoReCo annotations are parsed (future work, outside Phase 3).
 - Speak the constructed sentence aloud using text-to-speech.
 - Animate the reverse direction: typed text → signed animation played back on screen.
 - Run entirely on commodity hardware (no depth sensor, no GPU required for inference).
@@ -78,6 +78,8 @@ The finished SignBridge system has two operating modes.
 
 **Forward mode (signing → spoken language):**
 The user signs in front of their webcam. The system extracts hand and pose keypoints from each frame, accumulates 30-frame windows, classifies each window as a sign, commits recognised words above a confidence threshold, constructs a grammatical sentence from the word list, and plays the sentence as audio.
+
+> Since Phase 3, the forward path for continuous signing is a direct pose-to-English sequence-to-sequence translator (§15, Phase 3), replacing the planned window classifier → word accumulator → IndicBERT/BERTje chain below. The isolated-sign classifier from Phases 1-2 remains as a separate model.
 
 **Reverse mode (text → signed animation):**
 A hearing user types a message. The system tokenises the sentence into sign vocabulary words, looks up reference keypoint sequences for each word, and plays back a skeleton animation on screen that the deaf user can read.
@@ -158,9 +160,11 @@ flowchart TD
 | Trainer                     | `backend/ml/training/trainer.py`      | ✅ Complete |
 | LabelSmoothingCrossEntropy  | `backend/ml/training/losses.py`       | ✅ Complete |
 | Evaluator + ReportGenerator | `backend/ml/evaluation/`              | ✅ Complete |
-| WordAccumulator             | `backend/ml/inference/accumulator.py` | ⏳ Phase 3  |
-| NLP sentence construction   | `backend/nlp/`                        | ⏳ Phase 3  |
-| TTS                         | `backend/tts/`                        | ⏳ Phase 3  |
+| iSign data pipeline         | `backend/phase3/data/`                | ✅ Complete |
+| Pose-to-English translator  | `backend/phase3/models/translator.py` | ✅ Implemented (T5-small; training under research gates) |
+| Grounding evaluation        | `backend/phase3/evaluation/`          | ✅ Complete |
+| Multilingual translation + TTS | `backend/phase3/multilingual/`     | ✅ Implemented (untested end-to-end) |
+| WordAccumulator / NLP sentence construction | `backend/ml/inference/`, `backend/nlp/` | Superseded by the Phase 3 translator |
 | FastAPI + WebSocket         | `backend/api/` + `backend/main.py`  | ⏳ Phase 4  |
 | React frontend              | `frontend/`                           | ⏳ Phase 5  |
 
@@ -328,7 +332,7 @@ Reference: Müller, Kornblith & Hinton (NeurIPS 2019). *When Does Label Smoothin
 | Dropout LSTM            | 0.3               | Between LSTM layers                                     |
 | Dropout classifier      | 0.4               | Heaviest at the prediction head                         |
 
-### 7.6 Word accumulator (planned — Phase 3)
+### 7.6 Word accumulator (superseded by the Phase 3 translator)
 
 The accumulator sits between the model output and the NLP layer. It prevents noisy single-window predictions from being committed as recognised words.
 
@@ -337,7 +341,7 @@ The accumulator sits between the model output and the NLP layer. It prevents noi
 - Pause detection: if no sign is detected for **1.5 seconds**, the sentence is finalised
 - Duplicate suppression: the same sign cannot be committed twice consecutively
 
-### 7.7 NLP sentence construction (planned — Phase 3)
+### 7.7 NLP sentence construction (superseded by the Phase 3 translator)
 
 ISL and NGT have fundamentally different grammar from their spoken-language counterparts. ISL generally follows topic-comment structure with reduced function words. NGT has its own spatial grammar with non-manual markers.
 
@@ -437,8 +441,16 @@ ISL_NGT-Sign-Language-Interpreter/
 │   │   │       ├── evaluator.py           # Evaluator (all metrics)
 │   │   │       └── report.py              # ReportGenerator (PNG + JSON)
 │   │   │
-│   │   ├── nlp/                           # Sentence construction — Phase 3
-│   │   ├── tts/                           # Text-to-speech — Phase 3
+│   │   ├── phase3/                        # iSign pose-to-English translation (Phase 3)
+│   │   │   ├── data/                      # extraction, manifests, source groups, preprocessing, datasets, cache
+│   │   │   ├── models/                    # modality encoders, fusion, temporal blocks, alignment, T5 translator
+│   │   │   ├── training/                  # full-run trainer, pilot trainer, scheduler
+│   │   │   ├── evaluation/                # translation metrics, beam search, grounding suite
+│   │   │   ├── multilingual/              # MarianMT / NLLB translation, gTTS
+│   │   │   ├── inference/                 # session + end-to-end pipeline
+│   │   │   └── tests/                     # 144 tests
+│   │   ├── nlp/                           # Superseded by phase3/
+│   │   ├── tts/                           # Superseded by phase3/multilingual/
 │   │   ├── api/                           # FastAPI route handlers — Phase 4
 │   │   ├── tests/
 │   │   │   ├── test_pose.py               # 12 pose tests (Phase 1)
@@ -450,9 +462,10 @@ ISL_NGT-Sign-Language-Interpreter/
 │   │   ├── processed/                     # .npy arrays from pose extraction
 │   │   └── self_recorded/                 # Webcam recordings
 │   │
-│   ├── docs/phases/
-│   │   ├── PHASE_1.md                     # Phase 1 implementation record
-│   │   └── PHASE_2.md                     # Phase 2 implementation record
+│   ├── docs/
+│   │   ├── phases/PHASE_1.md .. PHASE_3.md # Phase implementation records
+│   │   ├── phase3/                        # Gate reports, pilot protocol, literature review
+│   │   └── diagrams/                      # Rendered diagrams (Phase 3 set predates the T5 swap)
 │   │
 │   ├── scripts/
 │   │   ├── collect_data.py                # Webcam data collection CLI
@@ -461,7 +474,10 @@ ISL_NGT-Sign-Language-Interpreter/
 │   │   ├── evaluate.py                    # Evaluation CLI
 │   │   ├── run_phase_1.py                 # Phase 1 runner
 │   │   ├── run_phase_2.py                 # Phase 2 runner (with step resumption)
-│   │   └── run_all_phases.py              # Master runner
+│   │   ├── run_all_phases.py              # Master runner
+│   │   ├── one_run.py                     # Phase 3 staged runner (Stages 01-10)
+│   │   ├── phase3_diagnostics/            # Grounding diagnostics, pose cache builder
+│   │   └── phase3_pilot/                  # Pilot cohorts, configs, train/eval queues, analyses
 │   │
 │   ├── runs/                              # Training logs + phase status files
 │   ├── .env.example                       # Environment variable template
@@ -692,9 +708,11 @@ gantt
     section Phase 2
     CNN BiLSTM Training Pipeline    :done, p2, 2026-09-06, 2026-09-09
     section Phase 3
-    NLP and Accumulator             :active, p3, 2026-09-09, 2026-10-01
+    iSign data preparation          :done, p3a, 2026-09-25, 2026-11-30
+    T5-small translator             :done, p3b, 2026-12-01, 2026-12-09
+    Grounding research gates        :active, p3c, 2026-12-10, 2026-12-31
     section Phase 4
-    FastAPI WebSocket Backend       :p4, after p3, 21d
+    FastAPI WebSocket Backend       :p4, after p3c, 21d
     section Phase 5
     React Frontend                  :p5, after p4, 28d
 ```
@@ -760,50 +778,76 @@ Full evaluation report: `signbridge/backend/ml/evaluation/reports/isl_20260913_1
 > work, not part of this phase. All new code lives under
 > `signbridge/backend/phase3/`, fully separate from Phase 1/2.
 >
-> **Direction update (2026-11-30):** the translation core will be a
-> pretrained **T5-small** fed by a jointly-trained pose adapter, replacing
-> the from-scratch Transformer + GPT-2 tokenizer built first. This swap is
-> planned, not yet implemented; the from-scratch model is what the code
-> currently contains. T5-base is a later comparison.
+> **Current architecture (2026-12):** body, hands and face pose streams
+> (with validity masks) pass through per-modality encoders and a fusion
+> layer, then a jointly trained adapter into a pretrained **T5-small**
+> (`google-t5/t5-small`, 60.9M parameters in total), whose decoder writes the
+> English sentence. Optional, configurable variants add mask-aware temporal
+> Conv1D blocks and a training-only pose-text contrastive (InfoNCE) loss.
+
+```mermaid
+flowchart LR
+    P["iSign .pose clip"] --> PRE["validity-aware 25 fps resample, shoulder-relative normalisation, 2x pooling"]
+    PRE --> ENC["body / hands / face encoders + fusion (384-d per frame)"]
+    ENC --> TMP["optional temporal Conv1D blocks"]
+    TMP --> AD["adapter 384 → 512"]
+    AD --> T5E["T5-small encoder"]
+    T5E --> T5D["T5-small decoder, beam 4"]
+    T5D --> EN["English"]
+    T5E -. "training only" .-> CL["pose-text InfoNCE"]
+    EN --> MT["MarianMT / NLLB"] --> TTS["gTTS"]
+```
+
+**Where it stands.** The first full-data run (paused at step 9,250) wrote
+fluent but generic English that largely ignored the signing. Phase 3 is now
+a gated research programme to make the translator use the signing, with
+every claim measured on a source-disjoint dev set:
+
+| Gate | Result |
+|---|---|
+| 1. Diagnostics | Weak grounding confirmed: a length-matched wrong clip raises NLL by only 0.07 nats/token; clip length explains 40-55% of the earlier shuffle gap; a frame-resampling bug found and fixed |
+| 2. Pilot data + corrected baseline | Source grouping fixed for dictionary clips and 263 val/test clips quarantined; nested 128/5K/20K cohorts; SSD feature cache; a 5K baseline matches the full-data checkpoint on grounding |
+| 3. 5K screening | Shared-T5 contrastive loss (E2) improves every grounding measure in 3/3 seeds and lowers chrF in 3/3 (lower character recall from shorter, less generic output); temporal blocks inconclusive; frozen-text alignment and hard negatives not adopted |
+| 4. 20K confirmation | Running (E0 vs E2, 16,000 steps) |
+| 5. Full-scale configuration | Not started |
+
+Absolute translation quality on dev is still close to an input-independent
+baseline. Reports: [`signbridge/docs/phase3/`](signbridge/docs/phase3/);
+authoritative record: [`PHASE_3.md`](signbridge/docs/phases/PHASE_3.md).
 
 Delivered so far:
 
 - `backend/phase3/data/` — split-archive extraction, manifest building
-  (group-level train/val/test split), the full preprocessing pipeline
-  (named-component extraction, FPS normalization, confidence masking,
-  body-relative spatial normalization, mask-aware temporal downsampling),
-  lazy-loading `Dataset`, dynamic-padding collator, `GPT2TokenizerFast`
-  wrapper, plus the data-preparation tools `pose_stats.py` (resumable
-  per-file scan of frame counts and landmark validity) and
-  `clean_manifest.py` (drops empty-text rows and bad recordings, writes
-  `manifest_*_clean.csv` and a removal report).
-- **Data preparation (complete, 2026-11-30):** the iSign pose corpus
-  (127,237 files, 247 GB) is extracted and verified on the external `D:`
-  drive, the raw archives are deleted, the full corpus was audited (0
-  corrupt files, 0 multi-person files, 0 group leakage across splits), and
-  cleaned manifests were built: 124,580 rows kept (112,790 train / 5,676
-  val / 6,114 test), 2,657 removed. Long clips are never split (no
-  word-level timestamps); only training clips over 500 downsampled frames
-  are dropped (87 clips). Measured numbers and the data-pipeline diagram
-  are in `docs/phases/PHASE_3.md` §3.
-- `backend/phase3/models/` — body/hands/face modality encoders + modality
-  dropout + fusion + sinusoidal positional encoding, 6-layer/4-layer
-  Transformer encoder-decoder (34,925,394 parameters, measured).
-- `backend/phase3/training/` — AdamW + custom warmup/inverse-sqrt schedule,
-  FP16 + gradient checkpointing + gradient accumulation, checkpoint
-  save/resume with compatibility verification.
-- `backend/phase3/evaluation/`, `multilingual/`, `inference/` — beam
-  search, BLEU/ROUGE-L/WER evaluation, MarianMT/NLLB translation, gTTS,
-  end-to-end inference pipeline with per-stage latency measurement.
-- `scripts/one_run.py` — master stage-based runner (Stages 01-10) with
-  persistent, resumable state (`runs/phase3/{run_id}/state.json`).
-- `backend/phase3/tests/` — 96 automated tests, all passing (run under the
-  `ml_cuda` conda environment, which has the CUDA build of PyTorch; the
-  `base` environment does not).
+  (source-group train/val/test split, corrected grouping in
+  `source_groups.py`), the preprocessing pipeline (named-component
+  extraction, validity-aware FPS normalisation, confidence masking,
+  shoulder-relative normalisation, mask-aware temporal pooling), lazy and
+  cached datasets, dynamic-padding collator, length-bucketed batch sampler,
+  `T5TokenizerFast` wrapper, and the data-preparation tools `pose_stats.py`
+  and `clean_manifest.py`.
+- **Data preparation:** 127,237 pose files (247 GB) extracted and audited;
+  cleaned manifests with 112,790 train / 5,676 val / 6,114 test rows; the
+  test split stays untouched until final model selection.
+- `backend/phase3/models/` — modality encoders, modality dropout, fusion,
+  pose adapter, T5-small translator, `ModelVariant` (temporal blocks,
+  contrastive alignment head).
+- `backend/phase3/training/` — full-run trainer (two LR groups, warmup +
+  inverse-sqrt, bf16, gradient checkpointing, checkpoint verification) and
+  the controlled pilot trainer (fixed step budgets, seeded, snapshots,
+  grounding evaluation during training, thermal throttling).
+- `backend/phase3/evaluation/` — BLEU/ROUGE-L/WER/chrF, beam search, and the
+  grounding suite (intervention NLL panel with source-clustered CIs,
+  likelihood-PMI and embedding retrieval, generation health).
+- `backend/phase3/multilingual/`, `inference/` — MarianMT/NLLB translation,
+  gTTS, end-to-end inference pipeline with per-stage latency measurement.
+- `scripts/one_run.py` (staged runner), `scripts/phase3_diagnostics/` and
+  `scripts/phase3_pilot/` (pilot cohorts, configs, training and evaluation
+  queues, split verification, chrF decomposition).
+- `backend/phase3/tests/` — 144 tests, all passing on the GPU under the
+  `ml_cuda` conda environment.
 
-Not yet done: swap in T5-small and its tokenizer with the pose adapter,
-build length-bucketed batching, then the 5,000-sample smoke test, full
-training, test-set evaluation, and live multilingual/TTS validation.
+Not yet done: Gate 4 results, Gate 5 full-scale training, test-set
+evaluation, and live multilingual/TTS validation.
 
 ### Phase 4 — FastAPI WebSocket Backend
 
@@ -837,7 +881,7 @@ Expected deliverables:
 ```mermaid
 pie title Implementation progress by subsystem
     "Complete — Phase 1 and 2" : 45
-    "Phase 3 — NLP layer" : 20
+    "Phase 3 — pose-to-English translation" : 20
     "Phase 4 — API layer" : 15
     "Phase 5 — Frontend" : 20
 ```
@@ -853,11 +897,14 @@ pie title Implementation progress by subsystem
 | Training on INCLUDE       | ✅ Complete     | 71.35% top-1 / 90.65% top-5 on 265 classes                    |
 | Training on NGT           | ⏳ Future work  | Requires HoReCo annotation parsing; not part of Phase 3         |
 | iSign data preparation     | ✅ Complete     | Extracted, audited, cleaned manifests — `docs/phases/PHASE_3.md` §3 |
-| iSign preprocessing pipeline | ✅ Implemented | `backend/phase3/data/` — see `docs/phases/PHASE_3.md`        |
-| Pose-to-English Transformer | ✅ Implemented (untrained) | `backend/phase3/models/` — 34.9M params, validated on synthetic data; to be replaced by T5-small |
-| T5-small + pose adapter    | ⬜ Planned      | Decided 2026-11-30 — see PHASE_3.md §10                         |
+| iSign preprocessing pipeline | ✅ Implemented | `backend/phase3/data/`, validity-aware resampling fix 2026-12-16 |
+| T5-small + pose adapter    | ✅ Implemented  | `backend/phase3/models/translator.py`, 60.9M params             |
+| Temporal / contrastive variants | ✅ Implemented | `ModelVariant`; shared-T5 InfoNCE is the current lead           |
+| Grounding evaluation suite | ✅ Implemented  | `backend/phase3/evaluation/grounding.py`, `scripts/phase3_pilot/` |
+| Pilot experiments (Gates 1-3) | ✅ Complete  | `signbridge/docs/phase3/`                                         |
+| Gate 4 (20K confirmation)  | 🟡 Running      | E0 vs E2, 16,000 steps                                            |
+| Phase 3 full training      | ⏸ Paused       | First run stopped at step 9,250; next full run waits on Gate 5    |
 | Multilingual translation + TTS | ✅ Implemented (untested end-to-end) | `backend/phase3/multilingual/`                    |
-| Phase 3 full training      | ⬜ Planned      | Waiting on the T5-small swap and length-bucketed batching       |
 | FastAPI + WebSocket       | ⏳ Phase 4      | `backend/api/` + `backend/main.py`                         |
 | React frontend            | ⏳ Phase 5      | `frontend/`                                                  |
 
@@ -904,6 +951,8 @@ pie title Implementation progress by subsystem
 | **RULES.md**        | `MDs/RULES.md`                            | Project conventions, coding standards, phase gate checklist, agent rules                                      | Before contributing or modifying any file |
 | **PHASE_1.md**      | `signbridge/docs/phases/PHASE_1.md`       | Phase 1 implementation record — what was built, test results, known limitations                              | To understand Phase 1 deliverables        |
 | **PHASE_2.md**      | `signbridge/docs/phases/PHASE_2.md`       | Phase 2 architecture rationale, training config, augmentation, evaluation metrics, research references        | To understand model design decisions      |
+| **PHASE_3.md**      | `signbridge/docs/phases/PHASE_3.md`       | Phase 3 implementation record — data pipeline, T5-small translator, variants, training, evaluation, results  | Before touching `backend/phase3/`          |
+| **Phase 3 research** | `signbridge/docs/phase3/`                | Gate reports (diagnostics, pilot data, screening), pilot protocol, literature review                         | To understand experiment evidence and decisions |
 | **isl_config.yaml** | `signbridge/backend/ml/training/configs/` | ISL training hyperparameters                                                                                  | Before running or modifying training      |
 | **.env.example**    | `signbridge/`                             | All configurable environment variables                                                                        | During setup                              |
 
