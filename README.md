@@ -465,7 +465,7 @@ ISL_NGT-Sign-Language-Interpreter/
 │   ├── docs/
 │   │   ├── phases/PHASE_1.md .. PHASE_3.md # Phase implementation records
 │   │   ├── phase3/                        # Gate reports, pilot protocol, literature review
-│   │   └── diagrams/                      # Mermaid sources (current) + rendered SVG/PNG
+│   │   └── diagrams/                      # mmd/ (Mermaid sources) + png/ (rendered)
 │   │
 │   ├── scripts/
 │   │   ├── collect_data.py                # Webcam data collection CLI

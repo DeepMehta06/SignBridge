@@ -277,7 +277,7 @@ jaw). Enforced by assertions at import time and by
 
 ## 8. Preprocessing (`backend/phase3/data/preprocessor.py`)
 
-![Preprocessing pipeline](../diagrams/03_preprocessing_pipeline.svg)
+![Preprocessing pipeline](../diagrams/png/03_preprocessing_pipeline.png)
 
 1. **Extract named components** — by name from the file's own header.
 2. **FPS normalization** — validity-aware interpolation of coordinates and
@@ -409,7 +409,7 @@ don't match the current model — verified by test
 
 ## 14. Resume strategy
 
-![State machine](../diagrams/07_resume_state_machine.svg)
+![State machine](../diagrams/png/07_resume_state_machine.png)
 
 `scripts/one_run.py` persists `PENDING/RUNNING/COMPLETED/FAILED` per stage
 to `runs/phase3/{run_id}/state.json`. A stage marked `COMPLETED` is only
@@ -488,7 +488,7 @@ is also measured on the fixed source-disjoint `dev1000` cohort:
 
 ## 18. Multilingual architecture
 
-![Multilingual pipeline](../diagrams/09_multilingual_pipeline.svg)
+![Multilingual pipeline](../diagrams/png/09_multilingual_pipeline.png)
 
 English needs no translation model. Dutch/Hindi/Spanish/French/German use
 `Helsinki-NLP/opus-mt-en-{nl,hi,es,fr,de}`; Marathi has no dedicated
@@ -498,7 +498,7 @@ use and cached per-process — never reloaded per call. TTS via `gTTS`.
 
 ## 19. Inference
 
-![End-to-end system](../diagrams/10_end_to_end_system.svg)
+![End-to-end system](../diagrams/png/10_end_to_end_system.png)
 
 `backend/phase3/inference/session.py` + `pipeline.py` implement
 START/STOP-session -> preprocessing -> encode -> beam-search decode ->
@@ -679,8 +679,8 @@ flowchart TD
 
 Diagrams 01, 03, 04, 05, 06 and 08 in `docs/diagrams/` were updated on
 2026-12-16 for the T5-small architecture and the validity-aware resampling,
-and re-rendered with `@mermaid-js/mermaid-cli` 12.2.0 (SVG with transparent
-background, PNG at 2x on white).
+and re-rendered with `@mermaid-js/mermaid-cli` 12.2.0 (PNG at 2x on white).
+Sources are in `docs/diagrams/mmd/`, rendered images in `docs/diagrams/png/`.
 
 ## 27. Limitations
 
