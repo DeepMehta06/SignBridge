@@ -1,0 +1,20 @@
+{
+  "exp_id": "E2b_frozen_screen5k_s42",
+  "train_manifest": "runs/phase3/pilot_data/train_screen5k.csv",
+  "dev_manifest": "runs/phase3/pilot_data/dev1000.csv",
+  "cache_dir": "C:/Users/Deep/signbridge_local/cache/pose_v1_d370157155c6",
+  "out_dir": "runs/phase3/pilot/E2b_frozen_screen5k_s42",
+  "ckpt_dir": "C:/Users/Deep/signbridge_local/runs/pilot/E2b_frozen_screen5k_s42",
+  "variant": {
+    "align_mode": "frozen_text",
+    "align_text_dim": 384
+  },
+  "seed": 42,
+  "max_steps": 4000,
+  "warmup_frac": 0.06,
+  "eval_every": 250,
+  "batch_size": 32,
+  "grad_accum": 1,
+  "log_every": 50,
+  "text_bank": "C:/Users/Deep/signbridge_local/text_emb/minilm_l6_confirm20k_devfull.npz"
+}
