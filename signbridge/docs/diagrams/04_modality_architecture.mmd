@@ -27,6 +27,9 @@ flowchart TD
     H7 --> M
     F7 --> M
     M --> C["Concat -> (T, 384)"]
-    C --> P["Linear 384->256 -> LayerNorm -> Dropout 0.1"]
-    P --> PE["+ Sinusoidal positional encoding"]
-    PE --> OUT["(T, 256) -> Transformer Encoder"]
+    C --> P["Fusion: Linear 384->384 -> LayerNorm -> Dropout 0.1"]
+    P --> TB{"temporal_blocks > 0 ?"}
+    TB -- yes --> TE["N x residual block: LayerNorm -> Conv1d(384, k=5, stride 1) -> GELU -> Dropout; padded frames zeroed"]
+    TB -- no --> AD
+    TE --> AD["PoseAdapter: Linear 384->512 -> LayerNorm -> Dropout"]
+    AD --> OUT["(T, 512) -> T5-small encoder as inputs_embeds (no added positional encoding)"]

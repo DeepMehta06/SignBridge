@@ -1,20 +1,22 @@
 flowchart TD
-    subgraph Encoder["Transformer Encoder (6 layers, d_model=256, heads=8, head_dim=32)"]
-        E0["input (B, T, 256) + src_key_padding_mask"]
-        E1["Layer 1: norm_first self-attn -> FFN 1024 -> ReLU"]
-        E2["Layer 2..6 (identical)"]
-        E0 --> E1 --> E2 --> EOUT["memory (B, T, 256)"]
+    subgraph Encoder["T5-small encoder (pretrained, 6 layers, d_model=512, 8 heads, relative position bias)"]
+        E0["adapter output (B, T, 512) + attention mask from src_key_padding_mask"]
+        E1["6 x pre-norm block: self-attention -> FFN 2048"]
+        E0 --> E1 --> EOUT["memory (B, T, 512)"]
     end
-    subgraph Decoder["Transformer Decoder (4 layers, d_model=256, heads=8)"]
-        D0["target_ids (B, S) -> token embedding + positional encoding"]
-        D1["Layer 1: causal self-attn -> cross-attn(memory) -> FFN 1024"]
-        D2["Layer 2..4 (identical)"]
-        D0 --> D1 --> D2 --> DOUT["hidden (B, S, 256)"]
+    subgraph Decoder["T5-small decoder (pretrained, 6 layers)"]
+        D0["target_ids[:, :-1], starting with pad id 0 -> tied token embedding"]
+        D1["6 x block: causal self-attention -> cross-attention(memory) -> FFN 2048"]
+        D0 --> D1 --> DOUT["hidden (B, S, 512)"]
     end
     EOUT --> D1
-    DOUT --> P["Linear 256->vocab_size"]
-    P --> LOGITS["logits (B, S, vocab_size)"]
+    DOUT --> SC["scale by d_model^-0.5"]
+    SC --> P["tied lm_head 512 -> 32,128"]
+    P --> LOGITS["logits (B, S, vocab)"]
+    LOGITS --> CE["cross-entropy vs target_ids[:, 1:], pad ignored, label smoothing 0.1"]
+    CE --> LOSS["training loss = CE (+ 0.5 x InfoNCE when align_mode = shared_t5)"]
 
-    CM["causal mask: upper-triangular -inf"] -.-> D1
-    PAD["src/target padding masks"] -.-> E1
-    PAD -.-> D1
+    EOUT -. "training only, align_mode = shared_t5" .-> PP["masked mean pool -> L2 normalise"]
+    TXT["target text -> same T5 encoder -> masked mean pool -> L2 normalise"] -.-> NCE
+    PP -.-> NCE["InfoNCE (tau 0.07, weight 0.5), in-batch negatives, identical texts masked"]
+    NCE -.-> LOSS

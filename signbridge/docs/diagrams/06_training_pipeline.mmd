@@ -1,21 +1,37 @@
 flowchart TD
-    A["train_loader (batch_size=8)"] --> B["micro-batch forward: autocast FP16"]
-    B --> C["CrossEntropyLoss ignore_index=pad, label_smoothing=0.1"]
-    C --> D["loss / grad_accum_steps -> scaler.scale().backward()"]
-    D --> E{"micro_step+1 % grad_accum_steps == 0 ?"}
-    E -- no --> A
-    E -- yes --> F["scaler.unscale_ -> clip_grad_norm_ 1.0"]
-    F --> G["scaler.step(optimizer) -> scaler.update()"]
-    G --> H["optimizer.zero_grad()"]
-    H --> I["scheduler.step() (ONE per optimizer step)"]
-    I --> J["global_step += 1"]
-    J --> A
+    subgraph Full["Full-run trainer (training/trainer.py, scripts/one_run.py Stage 07)"]
+        A["length-bucketed train_loader"] --> B["micro-batch forward: bf16 autocast (no GradScaler)"]
+        B --> C["CrossEntropy ignore_index=pad, label_smoothing=0.1"]
+        C --> D["loss / grad_accum_steps -> backward()"]
+        D --> E{"micro_step+1 % grad_accum_steps == 0 ?"}
+        E -- no --> A
+        E -- yes --> F["clip_grad_norm_ 1.0"]
+        F --> G["AdamW step: pose group peak 1e-3, T5 group peak 1e-4"]
+        G --> H["zero_grad -> scheduler.step() (warmup + inverse-sqrt, once per optimizer step)"]
+        H --> A
+        A -- "loader exhausted" --> K["epoch end"] --> L["evaluate() on val -> BLEU-4"]
+        L --> M{"val_bleu4 > best ?"}
+        M -- yes --> N["save best_isign.pt"]
+        M -- no --> O["epochs_without_improvement += 1"]
+        N --> LP["save last.pt"]
+        O --> LP
+        LP --> P{"patience reached ?"}
+        P -- yes --> Q["early stop"]
+        P -- no --> A
+    end
 
-    K["epoch end"] --> L["evaluate() on val split -> BLEU-4"]
-    L --> M{"val_bleu4 > best ?"}
-    M -- yes --> N["save best_isign.pt"]
-    M -- no --> O["epochs_without_improvement += 1"]
-    O --> P{">= patience 10 ?"}
-    P -- yes --> Q["early stop"]
-    P -- no --> K
-    N --> K
+    subgraph Pilot["Controlled pilot trainer (training/pilot.py)"]
+        PA["cached cohort (SSD), seeded sampler, physical batch 32"] --> PB["forward: CE + optional lambda x InfoNCE"]
+        PB --> PG["log smoothed CE, align loss, grad norm each loss sends to encoder output"]
+        PG --> PC["optimizer step (same AdamW, LRs, clipping); warmup = 6% of fixed step budget"]
+        PC --> PS["optional throttle sleep (step_sleep_s)"]
+        PS --> PD{"step in save_steps ?"}
+        PD -- yes --> PE["model-only snapshot step_NNNNN.pt"]
+        PD -- no --> PF{"step % eval_every == 0 ?"}
+        PE --> PF
+        PF -- yes --> PH["dev NLL + length-matched, same-source, time-reversed gaps -> dev_curve.csv"]
+        PF -- no --> PA
+        PH --> PI{"step == max_steps ?"}
+        PI -- no --> PA
+        PI -- yes --> PJ["final.pt + experiment.json (git state, config, params, summary)"]
+    end

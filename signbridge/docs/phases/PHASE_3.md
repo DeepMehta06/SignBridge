@@ -677,10 +677,10 @@ flowchart TD
     N --> O["gTTS → MP3"]
 ```
 
-The rendered diagrams in `docs/diagrams/` predate the T5 swap: 01, 04, 05,
-06 and 08 still show the from-scratch 256-d Transformer and the FP16 loop,
-and are kept only as a historical record. The Mermaid blocks in this
-document are current.
+Diagrams 01, 03, 04, 05, 06 and 08 in `docs/diagrams/` were updated on
+2026-12-16 for the T5-small architecture and the validity-aware resampling,
+and re-rendered with `@mermaid-js/mermaid-cli` 12.2.0 (SVG with transparent
+background, PNG at 2x on white).
 
 ## 27. Limitations
 

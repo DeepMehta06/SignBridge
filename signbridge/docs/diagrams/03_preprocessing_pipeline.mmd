@@ -1,6 +1,6 @@
 flowchart TD
     A["raw coords (T, 576, 3) + confidence (T, 576)"] --> B["1. Extract named components (POSE/FACE/LEFT_HAND/RIGHT_HAND/POSE_WORLD)"]
-    B --> C["2. FPS normalization: linear interpolation to 25 FPS"]
+    B --> C["2. FPS normalization: validity-aware interpolation to 25 FPS (undetected points never blended)"]
     C --> D["3. Build validity mask: confidence >= 0.5"]
     D --> E["4. Shoulder ref/scale per frame (image-space: idx 11,12; world-space separate)"]
     E --> F["Forward-fill then back-fill degenerate frames (scale < 1e-6)"]

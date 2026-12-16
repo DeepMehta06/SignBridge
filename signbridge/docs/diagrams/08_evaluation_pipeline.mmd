@@ -1,13 +1,29 @@
 flowchart TD
-    A["test_loader (untouched until final evaluation)"] --> B["model.encode() -> memory (B, T, 256)"]
-    B --> C["beam_search_generate beam=4, len_penalty=1.0, max_len=64"]
-    C --> D["decode token ids -> hypothesis text"]
-    D --> E["sacrebleu: BLEU-1/2/3/4"]
-    D --> F["rouge_score: ROUGE-L"]
-    D --> G["jiwer: WER"]
-    D --> H["generation stats: avg length, EOS completion rate, max-length hit rate"]
-    E --> I["report.json"]
-    F --> I
-    G --> I
-    H --> I
-    D --> J["predictions.csv (uid, reference, prediction)"]
+    subgraph Translation["Translation metrics (evaluation/evaluator.py)"]
+        A["held-out split (test untouched until final model selection; quarantine applied)"] --> B["model.encode() -> memory (B, T, 512)"]
+        B --> C["beam_search_generate beam=4, len_penalty=1.0, max_len=64"]
+        C --> D["decode token ids -> hypothesis text"]
+        D --> E["sacrebleu: BLEU-1/2/3/4"]
+        D --> F["rouge_score: ROUGE-L"]
+        D --> G["jiwer: WER"]
+        D --> H["generation stats: avg length, EOS completion rate, max-length hit rate"]
+        E --> I["report.json"]
+        F --> I
+        G --> I
+        H --> I
+        D --> J["predictions.csv (uid, reference, prediction)"]
+    end
+
+    subgraph Grounding["Grounding evaluation (evaluation/grounding.py, scripts/phase3_pilot/evaluate_pilot.py)"]
+        K["fixed source-disjoint dev1000 cohort"] --> L["teacher-forced unsmoothed NLL: matched clip (D0)"]
+        K --> M["interventions: wrong clip (unrestricted / length-matched / same-source), zero or constant pose, permuted or reversed time, modality removed, constant adapter output"]
+        L --> N["NLL gaps with source-clustered bootstrap CIs"]
+        M --> N
+        K --> O["retrieval pool 30 sources x 10 clips: likelihood PMI and shared-T5 embedding; all / same-source / same-source length-controlled"]
+        K --> P["beam + greedy generation: BLEU-1/4, chrF, ROUGE-L, distinct outputs, repeated trigrams, length ratio"]
+        P --> Q["length-matched re-pairing test + input-independent controls"]
+        S -. "two checkpoints compared (analyze_chrf.py)" .-> R["chrF decomposition: char precision/recall, word P/R, truncation control, same-clip qualitative table"]
+        N --> S["report.json, per_sample_nll.csv, retrieval_matrices.npz, predictions.csv"]
+        O --> S
+        Q --> S
+    end
