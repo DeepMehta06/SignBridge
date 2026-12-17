@@ -1,0 +1,28 @@
+{
+    "exp_id":  "E3_confirm20k_s42",
+    "train_manifest":  "runs/phase3/pilot_data/train_confirm20k.csv",
+    "dev_manifest":  "runs/phase3/pilot_data/dev1000.csv",
+    "cache_dir":  "C:/Users/Deep/signbridge_local/cache/pose_v1_d370157155c6",
+    "out_dir":  "runs/phase3/pilot/E3_confirm20k_s42",
+    "ckpt_dir":  "C:/Users/Deep/signbridge_local/runs/pilot/E3_confirm20k_s42",
+    "variant":  {
+                    "temporal_blocks":  2,
+                    "align_mode":  "shared_t5"
+                },
+    "seed":  42,
+    "max_steps":  16000,
+    "warmup_frac":  0.06,
+    "eval_every":  500,
+    "batch_size":  32,
+    "grad_accum":  1,
+    "log_every":  50,
+    "save_steps":  [
+                       4000,
+                       8000,
+                       12000,
+                       16000
+                   ],
+    "num_workers":  1,
+    "cpu_threads":  4,
+    "step_sleep_s":  0.3
+}
